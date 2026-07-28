@@ -1,0 +1,4 @@
+*.log
+*.permpilot-backup
+.vs/
+.vscode/

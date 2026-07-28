@@ -1,0 +1,13 @@
+{
+  "enabled": true,
+  "tools": ["Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", "PowerShell"],
+  "timeoutSeconds": 300,
+  "stealFocus": true,
+  "sound": true,
+  "maxPreviewLines": 400,
+  "neverPrompt": [
+    "^\\s*git\\s+(status|diff|log|show|branch)\\b",
+    "^\\s*(ls|pwd|cat|head|tail|echo|which|whoami)\\b",
+    "^\\s*Get-(ChildItem|Content|Location|Command)\\b"
+  ]
+}
