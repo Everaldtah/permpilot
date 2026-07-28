@@ -26,7 +26,20 @@ $HomeDir    = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
 $PermRoot   = Join-Path $HomeDir '.permpilot'
 $HookDir    = Join-Path $PermRoot 'hook'
 $ConfigPath = Join-Path $PermRoot 'config.json'
-$ModuleDir  = Join-Path $HomeDir 'Documents\WindowsPowerShell\Modules\PermPilot'
+
+# Documents is often redirected (OneDrive, Known Folder Move), so take the real
+# user-scope module directory from PSModulePath rather than guessing a path.
+function Get-UserModuleRoot {
+    $candidate = ($env:PSModulePath -split ';') |
+        Where-Object { $_ -and $_.StartsWith($HomeDir, [StringComparison]::OrdinalIgnoreCase) } |
+        Select-Object -First 1
+    if (-not $candidate) {
+        $docs = [Environment]::GetFolderPath('MyDocuments')
+        $candidate = Join-Path $docs 'WindowsPowerShell\Modules'
+    }
+    return $candidate
+}
+$ModuleDir  = Join-Path (Get-UserModuleRoot) 'PermPilot'
 
 function Write-Step { param([string]$Text) Write-Host "  $Text" -ForegroundColor Gray }
 
@@ -55,9 +68,9 @@ if ($Uninstall) {
 
 # 1. hook scripts
 New-Item -ItemType Directory -Path $HookDir -Force | Out-Null
-Copy-Item (Join-Path $Source 'src\hook\permpilot-hook.ps1')      $HookDir -Force
-Copy-Item (Join-Path $Source 'src\hook\Show-PermPilotPrompt.ps1') $HookDir -Force
-Write-Step "Hook installed to $HookDir"
+Copy-Item (Join-Path $Source 'src\hook\*.ps1') $HookDir -Force
+Remove-Item (Join-Path $HookDir 'Show-PermPilotPrompt.ps1') -Force -ErrorAction SilentlyContinue  # pre-1.1 layout
+Write-Step "Hook and console installed to $HookDir"
 
 # 2. config - never clobber an existing one
 if (Test-Path $ConfigPath) {

@@ -5,6 +5,10 @@
   "stealFocus": true,
   "sound": true,
   "maxPreviewLines": 400,
+  "cardPreviewLines": 14,
+  "consoleIdleExitSeconds": 120,
+  "hideConsoleWindow": true,
+  "showSessionTask": true,
   "neverPrompt": [
     "^\\s*git\\s+(status|diff|log|show|branch)\\b",
     "^\\s*(ls|pwd|cat|head|tail|echo|which|whoami)\\b",

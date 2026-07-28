@@ -3,34 +3,22 @@
     PermPilot PreToolUse hook for Claude Code.
 
 .DESCRIPTION
-    Claude Code pipes the pending tool call to this script on stdin and waits for
-    it to exit. We render the call in a topmost window, wait for the user, and
-    answer on stdout with a permissionDecision. Because Claude Code blocks on the
-    hook, the approval is fully synchronous - the session resumes the instant the
-    window is answered, from whatever app the user happened to be in.
+    Claude Code pipes the pending tool call to this script on stdin and blocks
+    until it exits, which is what makes the approval synchronous.
 
-    Fail-open by design: any error, timeout, or unrecognised payload exits 0 with
-    no decision, which hands the prompt straight back to the terminal.
+    The hook does not own a window. It posts the request into a shared queue,
+    makes sure the single PermPilot console is running, and waits for a verdict.
+    That way ten concurrent Claude Code sessions produce ten cards in one window
+    rather than ten windows fighting for the foreground.
+
+    Fail-open by design: any error or timeout exits 0 with no decision, which
+    hands the prompt straight back to the terminal.
 #>
 
 $ErrorActionPreference = 'Stop'
-$Root       = Split-Path -Parent $MyInvocation.MyCommand.Path
-$HomeDir    = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
-$ConfigPath = Join-Path $HomeDir '.permpilot\config.json'
-$StateDir   = Join-Path $env:LOCALAPPDATA 'PermPilot\sessions'
-$LogPath    = Join-Path $HomeDir '.permpilot\permpilot.log'
+$Root = Split-Path -Parent $MyInvocation.MyCommand.Path
+. (Join-Path $Root 'PermPilotShared.ps1')
 
-function Write-PermPilotLog {
-    param([string]$Message)
-    try {
-        $dir = Split-Path -Parent $LogPath
-        if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-        "$(Get-Date -Format 's')  $Message" | Add-Content -Path $LogPath -Encoding utf8
-    } catch { }
-}
-
-# Passthrough = "PermPilot has no opinion", which leaves Claude Code's own
-# permission flow untouched.
 function Exit-Passthrough {
     param([string]$Why = '')
     if ($Why) { Write-PermPilotLog "passthrough: $Why" }
@@ -51,48 +39,17 @@ function Exit-Decision {
     exit 0
 }
 
-$DefaultConfig = [ordered]@{
-    enabled         = $true
-    tools           = @('Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'Bash', 'PowerShell')
-    timeoutSeconds  = 300
-    stealFocus      = $true
-    sound           = $true
-    maxPreviewLines = 400
-    neverPrompt     = @(
-        '^\s*git\s+(status|diff|log|show|branch)\b',
-        '^\s*(ls|pwd|cat|head|tail|echo|which|whoami)\b',
-        '^\s*Get-(ChildItem|Content|Location|Command)\b'
-    )
-}
-
-function Get-PermPilotConfigOrDefault {
-    # OrderedDictionary has no Clone() on PS 5.1, so copy key by key.
-    $cfg = [ordered]@{}
-    foreach ($key in $DefaultConfig.Keys) { $cfg[$key] = $DefaultConfig[$key] }
-    if (Test-Path $ConfigPath) {
-        try {
-            $user = Get-Content -Raw -Path $ConfigPath | ConvertFrom-Json
-            foreach ($key in @($cfg.Keys)) {
-                if ($null -ne $user.PSObject.Properties[$key]) { $cfg[$key] = $user.$key }
-            }
-        } catch {
-            Write-PermPilotLog "config unreadable, using defaults: $($_.Exception.Message)"
-        }
-    }
-    return $cfg
-}
-
 function Get-Snippet {
     param($Text)
-    if ($null -eq $Text) { return @() }
-    return ([string]$Text) -split "`r?`n"
+    if ($null -eq $Text) { return , @() }
+    return , @(([string]$Text) -split "`r?`n")
 }
 
-# Turn a tool call into a headline plus the blocks the window renders.
+# Turn a tool call into a headline plus the blocks the console renders.
 function Build-Presentation {
     param([string]$ToolName, $ToolInput)
 
-    $name = { param($p) if ($p) { Split-Path -Leaf ([string]$p) } else { '(unknown)' } }
+    $leaf = { param($p) if ($p) { Split-Path -Leaf ([string]$p) } else { '(unknown)' } }
 
     switch -Regex ($ToolName) {
         '^Write$' {
@@ -101,9 +58,9 @@ function Build-Presentation {
             try { $exists = Test-Path -LiteralPath $file } catch { }
             $verb = if ($exists) { 'overwrite' } else { 'create' }
             return @{
-                Question = "Do you want to $verb $(& $name $file)?"
-                Context  = [string]$file
-                Blocks   = @(@{ Label = 'New contents'; Kind = 'add'; Lines = (Get-Snippet $ToolInput.content) })
+                question = "Do you want to $verb $(& $leaf $file)?"
+                context  = [string]$file
+                blocks   = @(@{ label = 'New contents'; kind = 'add'; lines = (Get-Snippet $ToolInput.content) })
             }
         }
         '^(Edit|MultiEdit)$' {
@@ -112,114 +69,135 @@ function Build-Presentation {
             if ($ToolInput.edits) {
                 $i = 1
                 foreach ($edit in $ToolInput.edits) {
-                    $blocks += @{ Label = "Edit $i - remove"; Kind = 'remove'; Lines = (Get-Snippet $edit.old_string) }
-                    $blocks += @{ Label = "Edit $i - add";    Kind = 'add';    Lines = (Get-Snippet $edit.new_string) }
+                    $blocks += @{ label = "Edit $i - remove"; kind = 'remove'; lines = (Get-Snippet $edit.old_string) }
+                    $blocks += @{ label = "Edit $i - add";    kind = 'add';    lines = (Get-Snippet $edit.new_string) }
                     $i++
                 }
             } else {
-                $blocks += @{ Label = 'Remove'; Kind = 'remove'; Lines = (Get-Snippet $ToolInput.old_string) }
-                $blocks += @{ Label = 'Add';    Kind = 'add';    Lines = (Get-Snippet $ToolInput.new_string) }
+                $blocks += @{ label = 'Remove'; kind = 'remove'; lines = (Get-Snippet $ToolInput.old_string) }
+                $blocks += @{ label = 'Add';    kind = 'add';    lines = (Get-Snippet $ToolInput.new_string) }
             }
             return @{
-                Question = "Do you want to edit $(& $name $file)?"
-                Context  = [string]$file
-                Blocks   = $blocks
+                question = "Do you want to edit $(& $leaf $file)?"
+                context  = [string]$file
+                blocks   = $blocks
             }
         }
         '^NotebookEdit$' {
             return @{
-                Question = "Do you want to edit $(& $name $ToolInput.notebook_path)?"
-                Context  = [string]$ToolInput.notebook_path
-                Blocks   = @(@{ Label = "Cell $($ToolInput.cell_id) ($($ToolInput.edit_mode))"; Kind = 'add'
-                                Lines = (Get-Snippet $ToolInput.new_source) })
+                question = "Do you want to edit $(& $leaf $ToolInput.notebook_path)?"
+                context  = [string]$ToolInput.notebook_path
+                blocks   = @(@{ label = "Cell $($ToolInput.cell_id) ($($ToolInput.edit_mode))"; kind = 'add'
+                                lines = (Get-Snippet $ToolInput.new_source) })
             }
         }
         '^(Bash|PowerShell)$' {
             $cmd = [string]$ToolInput.command
             $head = ($cmd -split "`r?`n")[0]
-            if ($head.Length -gt 60) { $head = $head.Substring(0, 60) + '...' }
-            $blocks = @(@{ Label = "$ToolName command"; Kind = 'cmd'; Lines = (Get-Snippet $cmd) })
+            if ($head.Length -gt 64) { $head = $head.Substring(0, 64) + '...' }
+            $blocks = @(@{ label = "$ToolName command"; kind = 'cmd'; lines = (Get-Snippet $cmd) })
             if ($ToolInput.description) {
-                $blocks = @(@{ Label = 'What it does'; Kind = 'plain'; Lines = (Get-Snippet $ToolInput.description) }) + $blocks
+                $blocks = @(@{ label = 'What it does'; kind = 'plain'; lines = (Get-Snippet $ToolInput.description) }) + $blocks
             }
             return @{
-                Question = "Do you want to run $head ?"
-                Context  = $ToolName
-                Blocks   = $blocks
+                question = "Do you want to run $head"
+                context  = $ToolName
+                blocks   = $blocks
             }
         }
         default {
             return @{
-                Question = "Do you want to allow $ToolName?"
-                Context  = $ToolName
-                Blocks   = @(@{ Label = 'Tool input'; Kind = 'plain'
-                                Lines = (Get-Snippet ($ToolInput | ConvertTo-Json -Depth 8)) })
+                question = "Do you want to allow $ToolName?"
+                context  = $ToolName
+                blocks   = @(@{ label = 'Tool input'; kind = 'plain'
+                                lines = (Get-Snippet ($ToolInput | ConvertTo-Json -Depth 8)) })
             }
         }
     }
 }
 
 # ---------------------------------------------------------------------------
+$requestId = $null
 try {
     $raw = [Console]::In.ReadToEnd()
     if ([string]::IsNullOrWhiteSpace($raw)) { Exit-Passthrough 'empty stdin' }
     $payload = $raw | ConvertFrom-Json
 
-    $config = Get-PermPilotConfigOrDefault
+    $config = Get-PermPilotSettings
     if (-not $config.enabled) { Exit-Passthrough 'disabled' }
 
     $toolName = [string]$payload.tool_name
-    if ($config.tools -notcontains $toolName) { Exit-Passthrough "tool $toolName not watched" }
+    if (@($config.tools) -notcontains $toolName) { Exit-Passthrough "tool $toolName not watched" }
 
-    # Respect the mode the user already picked inside Claude Code.
+    # Respect the mode the user already chose inside Claude Code.
     $mode = [string]$payload.permission_mode
     if ($mode -in @('bypassPermissions', 'acceptEdits', 'plan')) { Exit-Passthrough "permission_mode=$mode" }
 
-    # "Allow all during this session" from an earlier prompt.
     $sessionId = [string]$payload.session_id
-    $flag = $null
-    if ($sessionId) {
-        $safeId = ($sessionId -replace '[^A-Za-z0-9\-_]', '_')
-        $flag = Join-Path $StateDir "$safeId.allow"
-        if (Test-Path $flag) { Exit-Decision -Decision allow -Reason 'PermPilot: session-wide approval already granted' }
+    if (Test-PermPilotSessionGranted -SessionId $sessionId) {
+        Exit-Decision -Decision allow -Reason 'PermPilot: session-wide approval already granted'
     }
 
     # Quiet commands the user never wants to be interrupted for.
     if ($toolName -in @('Bash', 'PowerShell')) {
         $cmd = [string]$payload.tool_input.command
-        foreach ($pattern in $config.neverPrompt) {
+        foreach ($pattern in @($config.neverPrompt)) {
             if ($cmd -match $pattern) { Exit-Passthrough "neverPrompt match: $pattern" }
         }
     }
 
     $view = Build-Presentation -ToolName $toolName -ToolInput $payload.tool_input
-    $context = $view.Context
-    if ($payload.cwd) { $context = "$context   -   $($payload.cwd)" }
+    $timeout = [int]$config.timeoutSeconds
+    $requestId = [guid]::NewGuid().ToString('N')
+    $task = if ([bool]$config.showSessionTask) { Get-PermPilotSessionTask -TranscriptPath ([string]$payload.transcript_path) } else { '' }
 
-    . (Join-Path $Root 'Show-PermPilotPrompt.ps1')
-    $answer = Show-PermPilotPrompt -Question $view.Question -Context $context -Blocks $view.Blocks `
-        -TimeoutSeconds ([int]$config.timeoutSeconds) -StealFocus ([bool]$config.stealFocus) `
-        -Sound ([bool]$config.sound) -MaxPreviewLines ([int]$config.maxPreviewLines)
+    $request = @{
+        id           = $requestId
+        sessionId    = $sessionId
+        sessionLabel = (Get-PermPilotSessionLabel -SessionId $sessionId -Cwd ([string]$payload.cwd))
+        task         = $task
+        cwd          = [string]$payload.cwd
+        tool         = $toolName
+        question     = $view.question
+        context      = $view.context
+        blocks       = $view.blocks
+        pid          = $PID
+        createdUtc   = (Get-Date).ToUniversalTime().ToString('o')
+        expiresUtc   = (Get-Date).ToUniversalTime().AddSeconds($timeout).ToString('o')
+    }
+    Write-PermPilotRequest -Request $request | Out-Null
+    Write-PermPilotLog "queued $requestId ($toolName, session $($request.sessionLabel))"
+
+    Start-PermPilotConsole -ConsoleScript (Join-Path $Root 'permpilot-console.ps1') | Out-Null
+
+    # Wait for the console. Polling rather than a wait handle so a console crash
+    # can never leave the hook parked forever.
+    $deadline = (Get-Date).AddSeconds($timeout)
+    $answer = $null
+    $lastLaunchAttempt = Get-Date
+    while ((Get-Date) -lt $deadline) {
+        $response = Read-PermPilotResponse -Id $requestId
+        if ($response) { $answer = [string]$response.decision; break }
+        # If the console died before picking this up, bring it back - but no more
+        # than once every few seconds, or a slow console start turns into a
+        # process storm as every waiting hook keeps relaunching it.
+        if (((Get-Date) - $lastLaunchAttempt).TotalSeconds -ge 5 -and -not (Test-PermPilotConsoleRunning)) {
+            $lastLaunchAttempt = Get-Date
+            Start-PermPilotConsole -ConsoleScript (Join-Path $Root 'permpilot-console.ps1') | Out-Null
+        }
+        Start-Sleep -Milliseconds 120
+    }
+
+    Remove-PermPilotExchange -Id $requestId
 
     switch ($answer) {
-        'yes' {
-            Exit-Decision -Decision allow -Reason 'PermPilot: approved by user'
-        }
-        'session' {
-            if ($flag) {
-                if (-not (Test-Path $StateDir)) { New-Item -ItemType Directory -Path $StateDir -Force | Out-Null }
-                Set-Content -Path $flag -Value (Get-Date -Format 's') -Encoding utf8
-            }
-            Exit-Decision -Decision allow -Reason 'PermPilot: approved for the rest of this session'
-        }
-        'no' {
-            Exit-Decision -Decision deny -Reason 'The user rejected this action in PermPilot. Stop and ask what to do differently.'
-        }
-        default {
-            Exit-Passthrough 'timed out; deferring to the terminal prompt'
-        }
+        'yes'     { Exit-Decision -Decision allow -Reason 'PermPilot: approved by user' }
+        'session' { Exit-Decision -Decision allow -Reason 'PermPilot: approved for the rest of this session' }
+        'no'      { Exit-Decision -Decision deny  -Reason 'The user rejected this action in PermPilot. Stop and ask what to do differently.' }
+        default   { Exit-Passthrough 'timed out; deferring to the terminal prompt' }
     }
 } catch {
     Write-PermPilotLog "error: $($_.Exception.Message)"
+    if ($requestId) { Remove-PermPilotExchange -Id $requestId }
     Exit-Passthrough 'unhandled error'
 }

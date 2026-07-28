@@ -1,53 +1,85 @@
 # PermPilot
 
-Approve Claude Code's permission prompts from anywhere on your desktop.
+Approve Claude Code's permission prompts from anywhere on your desktop — across
+every session you have running at once.
 
-Claude Code asks before it writes a file or runs a command — but that prompt only
-exists inside the terminal. If you alt-tabbed into a game, a browser or your IDE,
-the session just sits there waiting and you don't know it.
+Claude Code asks before it writes a file or runs a command, but that prompt only
+exists inside its terminal. If you alt-tabbed into a game, a browser or your IDE,
+the session just sits there waiting and you don't know it. And if you're running
+three sessions on three different tasks, you have to go hunting for which one
+stopped.
 
-PermPilot moves that prompt onto your desktop. When Claude Code is about to touch
-something, a topmost window pulls itself to the front, shows you the exact diff or
-command, and waits. Pick an answer and it vanishes; Claude Code continues in the
-same instant, from whatever window you were in.
+PermPilot puts every one of those prompts into a single window. When any session
+is about to touch something, the window pulls itself to the front and shows one
+card per pending request — labelled with the session it came from and what that
+session is working on. Answer them individually, in any order. Each answer
+releases that session instantly, from whatever window you were in.
 
 ```
-╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
- PERMPILOT   src/models/modelProfile.ts                       04:58 left
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ PERMPILOT                                   2 pending across 2 sessions
 
- Do you want to create modelProfile.ts?
+ ┌────────────────────────────────────────────────────────────────────────┐
+ │ ❯ riftline-demo~a1b2c3   [Write]                                 04:58 │
+ │   add a model profile type and wire it into the loader                 │
+ │                                                                        │
+ │   Do you want to create modelProfile.ts?                               │
+ │   src/models/modelProfile.ts                                           │
+ │   ┌──────────────────────────────────────────────────────────────────┐ │
+ │   │ New contents                                                     │ │
+ │   │ + export interface ModelProfile {                                │ │
+ │   │ +   id: string;                                                  │ │
+ │   │ + }                                                              │ │
+ │   └──────────────────────────────────────────────────────────────────┘ │
+ │   [ 1.  Yes ] [ 2.  Yes, allow all in this session ] [ 3.  No ]        │
+ └────────────────────────────────────────────────────────────────────────┘
+ ┌────────────────────────────────────────────────────────────────────────┐
+ │   solis-agent~d4e5f6    [Bash]                                   04:52 │
+ │   run the test suite before deploying                                  │
+ │                                                                        │
+ │   Do you want to run npm test -- --run                                 │
+ │   ...                                                                  │
+ └────────────────────────────────────────────────────────────────────────┘
 
- ┌──────────────────────────────────────────────────────────────────┐
- │ New contents                                                     │
- │ + export interface ModelProfile {                                │
- │ +   id: string;                                                  │
- │ +   displayName: string;                                         │
- │ + }                                                              │
- └──────────────────────────────────────────────────────────────────┘
-
- ❯ 1.  Yes
-   2.  Yes, allow all edits during this session
-   3.  No, tell Claude what to do differently
+ ↑/↓ or Tab pick a request - 1 approve - 2 approve all in that session
+ - 3 reject - A approve everything - Esc reject selected
 ```
 
 ## How it works
 
 PermPilot registers a [`PreToolUse` hook](https://docs.claude.com/en/docs/claude-code/hooks)
-in `~/.claude/settings.json`. Claude Code pipes the pending tool call to the hook
-on stdin and **blocks until the hook exits** — so the approval is genuinely
+in `~/.claude/settings.json`. Claude Code pipes each pending tool call to the hook
+on stdin and **blocks until the hook exits** — so approval is genuinely
 synchronous, not a notification you acknowledge after the fact.
 
-The hook renders the call, waits for you, and answers on stdout:
+Every session runs its own hook process, but the hooks don't own windows. Each one
+posts its request into a shared queue and waits:
+
+```
+Claude Code session A ──> hook ──┐
+Claude Code session B ──> hook ──┼──> queue ──> PermPilot console (one window)
+Claude Code session C ──> hook ──┘                     │
+              ▲                                        │
+              └──────────── verdict ───────────────────┘
+```
+
+A single console process (guarded by a named mutex) renders the queue, and writes
+each verdict back. The waiting hook picks it up and answers Claude Code:
 
 | You pick | Hook returns | Effect |
 | --- | --- | --- |
-| 1. Yes | `permissionDecision: allow` | The single call runs |
-| 2. Yes, allow all | `allow` + a session flag | Every later call in the same session is auto-approved |
+| 1. Yes | `permissionDecision: allow` | That one call runs |
+| 2. Yes, allow all in this session | `allow` + a session grant | Every later call from *that session only* is auto-approved |
 | 3. No | `permissionDecision: deny` | Claude is told you rejected it and asks what to do instead |
 | *timeout* | nothing | Falls back to the normal terminal prompt |
 
-It fails open: a crash, a bad payload, or an expired timer never blocks your
-session — the prompt just reappears in the terminal where it always was.
+Sessions stay isolated: approving everything in session A never approves anything
+in session B.
+
+The queue is plain files rather than pipes, so a console crash can't wedge a
+session — the hook simply reaches its own deadline and hands the prompt back to
+the terminal. Errors, timeouts and unparseable payloads all fail open the same
+way. The console hides itself when the queue empties and exits once idle.
 
 ## Install
 
@@ -69,22 +101,27 @@ Options:
 ```
 
 `install.ps1` backs up `settings.json` to `settings.json.permpilot-backup` before
-editing it, and leaves every hook you already had in place.
+editing, and leaves every hook you already had in place.
 
 ## Try it
 
 ```powershell
-Test-PermPilot        # demo prompt in 3 seconds - alt-tab away and watch it surface
+Test-PermPilot        # queues two demo requests from two pretend sessions
 ```
+
+Alt-tab away first — the console should surface on its own. Nothing is executed
+whichever button you press.
 
 ## Commands
 
 | Command | What it does |
 | --- | --- |
-| `Get-PermPilotStatus` | Installed? registered? enabled? how many session grants are live |
+| `Get-PermPilotStatus` | Installed? registered? console running? how many requests queued |
+| `Get-PermPilotQueue` | What's waiting right now, and which session it came from |
 | `Disable-PermPilot` / `Enable-PermPilot` | Toggle the window without unregistering the hook |
 | `Set-PermPilotConfig` | Change tools, timeout, sound, focus behaviour |
-| `Clear-PermPilotSession` | Revoke every "allow all this session" grant |
+| `Clear-PermPilotSession` | Revoke every "allow all in this session" grant |
+| `Stop-PermPilotConsole` | Close the console; it relaunches on the next request |
 | `Register-PermPilotHook` / `Unregister-PermPilotHook` | Manage the `settings.json` entry |
 | `Get-PermPilotLog` | Tail the decision log |
 
@@ -100,34 +137,46 @@ Test-PermPilot        # demo prompt in 3 seconds - alt-tab away and watch it sur
   "stealFocus": true,
   "sound": true,
   "maxPreviewLines": 400,
+  "cardPreviewLines": 14,
+  "consoleIdleExitSeconds": 120,
+  "hideConsoleWindow": true,
+  "showSessionTask": true,
   "neverPrompt": ["^\\s*git\\s+(status|diff|log|show|branch)\\b"]
 }
 ```
 
-- **tools** — which tool calls open the window. Changing this needs a
+- **tools** — which tool calls open the console. Changing this needs a
   `Register-PermPilotHook` afterwards to sync the matcher in `settings.json`.
-- **stealFocus** — pull the window to the foreground. Set `false` if you'd rather
-  it appear on top without taking focus (you then click it yourself).
+- **stealFocus** — pull the console to the foreground. Set `false` if you'd rather
+  it appear on top without taking focus.
 - **neverPrompt** — regexes matched against `Bash`/`PowerShell` commands. Matches
-  skip the window entirely and fall through to Claude Code's own rules, so
-  read-only commands don't interrupt you.
-- **timeoutSeconds** — after this the window closes and the prompt returns to the
+  skip the console and fall through to Claude Code's own rules, so read-only
+  commands don't interrupt you.
+- **cardPreviewLines** — how much of each diff to show per card before it's
+  truncated. Long previews scroll inside the card.
+- **showSessionTask** — label each card with what that session is working on,
+  read from the first message in its transcript.
+- **hideConsoleWindow** — hide the PowerShell window behind the console. Set
+  `false` if antivirus interferes with the hidden window.
+- **timeoutSeconds** — after this a request expires and the prompt returns to the
   terminal. The hook's `settings.json` timeout is kept 15s above this.
 
-PermPilot respects the mode you set inside Claude Code: in `acceptEdits`,
-`plan`, or `bypassPermissions` mode it stays out of the way entirely.
+PermPilot respects the mode you set inside Claude Code: in `acceptEdits`, `plan`,
+or `bypassPermissions` mode it stays out of the way entirely.
 
 ## Notes and limits
 
-- **Windows + PowerShell 5.1 or later.** The window is WPF.
+- **Windows + PowerShell 5.1 or later.** The console is WPF.
 - **Exclusive-fullscreen games** can't be drawn over by any normal window. Use
   borderless/windowed-fullscreen — nearly every modern title supports it — and
-  the prompt will surface correctly.
-- **Choosing "Yes" bypasses Claude Code's permission rules for that call** — that
-  is the point, you approved it — so treat the window with the same care you'd
-  treat the terminal prompt. Read the diff before clicking.
-- Session grants live in `%LOCALAPPDATA%\PermPilot\sessions` and are keyed by
-  Claude Code's session id, so they expire naturally when you start a new session.
+  the console will surface correctly.
+- **Approving bypasses Claude Code's permission rules for that call** — that is
+  the point, you approved it — so treat a card the way you'd treat the terminal
+  prompt. Read the diff before clicking.
+- Session grants live in `%LOCALAPPDATA%\PermPilot\sessions`, keyed by Claude
+  Code's session id, so they lapse naturally when you start a new session.
+- Closing the console by hand doesn't auto-deny anything. Pending requests time
+  out in their own hooks and reappear in their terminals.
 
 ## License
 
